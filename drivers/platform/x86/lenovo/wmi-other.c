@@ -32,6 +32,7 @@
 #include <linux/component.h>
 #include <linux/container_of.h>
 #include <linux/device.h>
+#include <linux/dmi.h>
 #include <linux/export.h>
 #include <linux/gfp_types.h>
 #include <linux/hwmon.h>
@@ -42,8 +43,11 @@
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/platform_profile.h>
+#include <linux/power_supply.h>
 #include <linux/types.h>
 #include <linux/wmi.h>
+
+#include <acpi/battery.h>
 
 #include "wmi-capdata.h"
 #include "wmi-events.h"
@@ -55,12 +59,14 @@
 #define LENOVO_OTHER_MODE_GUID "DC2A8805-3A8C-41BA-A6F7-092E0089CD3B"
 
 #define LWMI_DEVICE_ID_CPU 0x01
+#define LWMI_DEVICE_ID_BAT 0x03
 
 #define LWMI_FEATURE_ID_CPU_SPPT 0x01
 #define LWMI_FEATURE_ID_CPU_SPL 0x02
 #define LWMI_FEATURE_ID_CPU_FPPT 0x03
 
 #define LWMI_FEATURE_ID_FAN_RPM 0x03
+#define LWMI_FEATURE_ID_BAT_LIM 0x01
 
 #define LWMI_TYPE_ID_NONE 0x00
 
@@ -71,6 +77,8 @@
 #define LWMI_FAN_NR 4
 #define LWMI_FAN_ID(x) ((x) + LWMI_FAN_ID_BASE)
 
+#define LWMI_BAT_LIM_ID 1
+
 #define LWMI_ATTR_ID_FAN_RPM(x)						\
 	(FIELD_PREP(LWMI_ATTR_DEV_ID_MASK, LWMI_DEVICE_ID_FAN) |	\
 	 FIELD_PREP(LWMI_ATTR_FEAT_ID_MASK, LWMI_FEATURE_ID_FAN_RPM) |	\
@@ -78,8 +86,14 @@
 
 #define LWMI_FAN_DIV 100
 
+#define LWMI_ATTR_ID_BAT_LIM						\
+	(FIELD_PREP(LWMI_ATTR_DEV_ID_MASK, LWMI_DEVICE_ID_BAT) |	\
+	 FIELD_PREP(LWMI_ATTR_FEAT_ID_MASK, LWMI_FEATURE_ID_BAT_LIM) |	\
+	 FIELD_PREP(LWMI_ATTR_TYPE_ID_MASK, LWMI_BAT_LIM_ID))
+
 #define LWMI_OM_FW_ATTR_BASE_PATH "lenovo-wmi-other"
 #define LWMI_OM_HWMON_NAME "lenovo_wmi_other"
+#define LWMI_OM_BAT_EXT_NAME LWMI_OM_HWMON_NAME
 
 static BLOCKING_NOTIFIER_HEAD(om_chain_head);
 static DEFINE_IDA(lwmi_om_ida);
@@ -108,6 +122,7 @@ struct lwmi_om_priv {
 
 	struct device *hwmon_dev;
 	struct device *fw_attr_dev;
+	struct acpi_battery_hook battery_hook;
 	struct kset *fw_attr_kset;
 	struct notifier_block nb;
 	struct wmi_device *wdev;
@@ -1024,6 +1039,155 @@ static void lwmi_om_fw_attr_remove(struct lwmi_om_priv *priv)
 	device_unregister(priv->fw_attr_dev);
 }
 
+/* ======== Self (master: lenovo-wmi-other & battery) ======== */
+
+static const struct dmi_system_id supports_charge_limit_list[] = {
+	{
+		.ident = "Legion Go 8APU1",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "LENOVO"),
+			DMI_MATCH(DMI_PRODUCT_VERSION, "Legion Go 8APU1"),
+		},
+	},
+};
+
+static bool lwmi_supports_charge_limit(void)
+{
+	return dmi_first_match(supports_charge_limit_list);
+}
+
+static int lwmi_om_charge_limit_get_set(struct lwmi_om_priv *priv,
+					bool *val, bool set)
+{
+	struct wmi_method_args_32 args;
+	u32 method_id, retval;
+	int err;
+
+	method_id = set ? LWMI_FEATURE_VALUE_SET : LWMI_FEATURE_VALUE_GET;
+	args.arg0 = LWMI_ATTR_ID_BAT_LIM;
+	args.arg1 = set ? *val : 0;
+
+	err = lwmi_dev_evaluate_int(priv->wdev, 0x0, method_id,
+				    (unsigned char *)&args, sizeof(args),
+				    &retval);
+	if (err)
+		return err;
+
+	if (!set) {
+		*val = retval;
+		return 0;
+	}
+
+	return retval == 0 ? 0 : -EIO;
+}
+
+static int lwmi_om_power_supply_get_property(struct power_supply *psy,
+					     const struct power_supply_ext *ext,
+					     void *data,
+					     enum power_supply_property psp,
+					     union power_supply_propval *val)
+{
+	struct lwmi_om_priv *priv = data;
+	bool enable;
+	int ret;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		val->intval = 0;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		ret = lwmi_om_charge_limit_get_set(priv, &enable, false);
+		if (ret)
+			return ret;
+
+		val->intval = enable ? 80 : 100;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static int lwmi_om_power_supply_set_property(struct power_supply *psy,
+					     const struct power_supply_ext *ext,
+					     void *data,
+					     enum power_supply_property psp,
+					     const union power_supply_propval *val)
+{
+	struct lwmi_om_priv *priv = data;
+	int request = val->intval;
+	bool enable;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (request < 0 || request > 100)
+			return -EINVAL;
+
+		enable = request < 90;
+		return lwmi_om_charge_limit_get_set(priv, &enable, true);
+	default:
+		return -EINVAL;
+	}
+}
+
+static int lwmi_om_power_supply_property_is_writeable(struct power_supply *psy,
+						      const struct power_supply_ext *ext,
+						      void *data,
+						      enum power_supply_property psp)
+{
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static const enum power_supply_property lwmi_om_power_supply_props[] = {
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD
+};
+
+static const struct power_supply_ext lwmi_om_power_supply_ext = {
+	.name = LWMI_OM_BAT_EXT_NAME,
+	.properties = lwmi_om_power_supply_props,
+	.num_properties = ARRAY_SIZE(lwmi_om_power_supply_props),
+	.get_property = lwmi_om_power_supply_get_property,
+	.set_property = lwmi_om_power_supply_set_property,
+	.property_is_writeable = lwmi_om_power_supply_property_is_writeable,
+};
+
+static int lwmi_om_add_battery_hook(struct power_supply *battery,
+				    struct acpi_battery_hook *hook)
+{
+	struct lwmi_om_priv *priv = container_of(hook, struct lwmi_om_priv,
+						 battery_hook);
+	return power_supply_register_extension(battery,
+					       &lwmi_om_power_supply_ext,
+					       &priv->wdev->dev, priv);
+}
+
+static int lwmi_om_remove_battery_hook(struct power_supply *battery,
+				       struct acpi_battery_hook *hook)
+{
+	power_supply_unregister_extension(battery, &lwmi_om_power_supply_ext);
+	return 0;
+}
+
+static int lwmi_om_battery_bind(struct lwmi_om_priv *priv)
+{
+	priv->battery_hook.name = "Lenovo Other Mode WMI Battery Extension";
+	priv->battery_hook.add_battery = lwmi_om_add_battery_hook;
+	priv->battery_hook.remove_battery = lwmi_om_remove_battery_hook;
+
+	return devm_battery_hook_register(&priv->wdev->dev,
+					  &priv->battery_hook);
+}
+
+static void lwmi_om_battery_unbind(struct lwmi_om_priv *priv) {
+	battery_hook_unregister(&priv->battery_hook);
+}
+
 /* ======== Self (master: lenovo-wmi-other) ======== */
 
 /**
@@ -1094,6 +1258,7 @@ static int lwmi_other_probe(struct wmi_device *wdev, const void *context)
 {
 	struct component_match *master_match = NULL;
 	struct lwmi_om_priv *priv;
+	int err;
 
 	priv = devm_kzalloc(&wdev->dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
@@ -1109,6 +1274,13 @@ static int lwmi_other_probe(struct wmi_device *wdev, const void *context)
 	if (IS_ERR(master_match))
 		return PTR_ERR(master_match);
 
+	if (lwmi_supports_charge_limit()) {
+		err = lwmi_om_battery_bind(priv);
+		if (err)
+			dev_warn(&wdev->dev,
+				"Unable to register ACPI battery hook: %d\n", err);
+	}
+
 	return component_master_add_with_match(&wdev->dev, &lwmi_om_master_ops,
 					       master_match);
 }
@@ -1122,6 +1294,9 @@ static void lwmi_other_remove(struct wmi_device *wdev)
 	/* No IDA to free if the driver is never bound to its components. */
 	if (priv->ida_id >= 0)
 		ida_free(&lwmi_om_ida, priv->ida_id);
+
+	if (lwmi_supports_charge_limit())
+		lwmi_om_battery_unbind(priv);
 }
 
 static const struct wmi_device_id lwmi_other_id_table[] = {
